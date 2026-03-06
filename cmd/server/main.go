@@ -79,13 +79,14 @@ func (cs *clientSession) closeAllSSHStreams() {
 
 type server struct {
 	keepaliveTimeout time.Duration
+	psk              string
 
 	active       atomic.Pointer[clientSession]
 	nextStreamID atomic.Uint32
 }
 
-func newServer(keepaliveTimeout time.Duration) *server {
-	return &server{keepaliveTimeout: keepaliveTimeout}
+func newServer(keepaliveTimeout time.Duration, psk string) *server {
+	return &server{keepaliveTimeout: keepaliveTimeout, psk: psk}
 }
 
 func (s *server) handleClient(conn net.Conn) {
@@ -109,6 +110,32 @@ func (s *server) handleClient(conn net.Conn) {
 		conn:       conn,
 		writer:     bufio.NewWriter(conn),
 		sshStreams: make(map[uint32]chan []byte),
+	}
+
+	nonce, err := proto.GenerateAuthNonce()
+	if err != nil {
+		log.Printf("[server] failed to generate auth nonce for %s: %v", remote, err)
+		return
+	}
+	if err := sess.sendFrame(&proto.Frame{Type: proto.FrameAuthChallenge, Data: nonce}); err != nil {
+		log.Printf("[server] failed to send AUTH_CHALLENGE to %s: %v", remote, err)
+		return
+	}
+
+	resp, err := proto.ReadFrame(reader)
+	if err != nil {
+		log.Printf("[server] auth response read error from %s: %v", remote, err)
+		return
+	}
+	if resp.Type != proto.FrameAuthResponse {
+		log.Printf("[server] expected AUTH_RESPONSE from %s, got %s", remote, resp.Type)
+		_ = sess.sendFrame(&proto.Frame{Type: proto.FrameError, Data: []byte("expected AUTH_RESPONSE")})
+		return
+	}
+	if !proto.VerifyAuthProof(s.psk, nonce, resp.Data) {
+		log.Printf("[server] auth failed for %s", remote)
+		_ = sess.sendFrame(&proto.Frame{Type: proto.FrameError, Data: []byte("authentication failed")})
+		return
 	}
 
 	ack := proto.Frame{Type: proto.FrameHelloACK}
@@ -188,9 +215,14 @@ func main() {
 	clientAddr := flag.String("client-addr", envOrDefault("SSHPUNCH_CLIENT_ADDR", ":9000"), "address for client connections")
 	sshAddr := flag.String("ssh-addr", envOrDefault("SSHPUNCH_SSH_ADDR", ":2222"), "address for SSH connections")
 	keepaliveTimeout := flag.Duration("keepalive-timeout", 30*time.Second, "client keepalive timeout")
+	psk := flag.String("psk", envOrDefault("SSHPUNCH_PSK", ""), "pre-shared key for client authentication")
 	flag.Parse()
 
-	srv := newServer(*keepaliveTimeout)
+	if *psk == "" {
+		log.Fatal("error: --psk is required (or set SSHPUNCH_PSK)")
+	}
+
+	srv := newServer(*keepaliveTimeout, *psk)
 
 	clientLn, err := net.Listen("tcp", *clientAddr)
 	if err != nil {

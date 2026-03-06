@@ -25,10 +25,12 @@ type client struct {
 	serverAddr string
 	targetAddr string
 	keepalive  time.Duration
+	psk        string
 
 	mu     sync.Mutex
 	conn   net.Conn
 	writer *bufio.Writer
+	reader *bufio.Reader
 
 	localMu sync.RWMutex
 	locals  map[uint32]net.Conn
@@ -48,10 +50,12 @@ func (c *client) connect() error {
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", c.serverAddr, err)
 	}
+	reader := bufio.NewReader(conn)
 
 	c.mu.Lock()
 	c.conn = conn
 	c.writer = bufio.NewWriter(conn)
+	c.reader = reader
 	c.mu.Unlock()
 
 	hello := proto.Frame{Type: proto.FrameHello}
@@ -60,10 +64,23 @@ func (c *client) connect() error {
 		return fmt.Errorf("send HELLO: %w", err)
 	}
 
-	f, err := proto.ReadFrame(bufio.NewReader(conn))
+	f, err := proto.ReadFrame(reader)
 	if err != nil {
 		conn.Close()
-		return fmt.Errorf("read HELLO_ACK: %w", err)
+		return fmt.Errorf("read handshake frame: %w", err)
+	}
+	if f.Type == proto.FrameAuthChallenge {
+		proof := proto.ComputeAuthProof(c.psk, f.Data)
+		if err := c.sendFrame(&proto.Frame{Type: proto.FrameAuthResponse, Data: proof}); err != nil {
+			conn.Close()
+			return fmt.Errorf("send AUTH_RESPONSE: %w", err)
+		}
+
+		f, err = proto.ReadFrame(reader)
+		if err != nil {
+			conn.Close()
+			return fmt.Errorf("read HELLO_ACK after auth: %w", err)
+		}
 	}
 	if f.Type == proto.FrameError {
 		conn.Close()
@@ -177,7 +194,12 @@ func (c *client) pumpLocal(streamID uint32, local net.Conn) {
 }
 
 func (c *client) readLoop() error {
-	reader := bufio.NewReader(c.conn)
+	c.mu.Lock()
+	reader := c.reader
+	c.mu.Unlock()
+	if reader == nil {
+		return fmt.Errorf("connection reader not initialized")
+	}
 	for {
 		f, err := proto.ReadFrame(reader)
 		if err != nil {
@@ -237,6 +259,7 @@ func (c *client) run() {
 			c.conn.Close()
 			c.conn = nil
 		}
+		c.reader = nil
 		c.mu.Unlock()
 
 		c.closeAllLocals()
@@ -249,10 +272,15 @@ func main() {
 	serverAddr := flag.String("server-addr", envOrDefault("SSHPUNCH_SERVER_ADDR", ""), "server client-listen address")
 	targetAddr := flag.String("target-addr", envOrDefault("SSHPUNCH_TARGET_ADDR", "127.0.0.1:22"), "local SSH target address")
 	keepalive := flag.Duration("keepalive", 10*time.Second, "keepalive interval")
+	psk := flag.String("psk", envOrDefault("SSHPUNCH_PSK", ""), "pre-shared key for server authentication")
 	flag.Parse()
 
 	if *serverAddr == "" {
 		fmt.Fprintln(os.Stderr, "error: --server-addr is required (or set SSHPUNCH_SERVER_ADDR)")
+		os.Exit(1)
+	}
+	if *psk == "" {
+		fmt.Fprintln(os.Stderr, "error: --psk is required (or set SSHPUNCH_PSK)")
 		os.Exit(1)
 	}
 
@@ -260,6 +288,7 @@ func main() {
 		serverAddr: *serverAddr,
 		targetAddr: *targetAddr,
 		keepalive:  *keepalive,
+		psk:        *psk,
 		locals:     make(map[uint32]net.Conn),
 	}
 

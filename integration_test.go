@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ type miniServer struct {
 	keepaliveTimeout time.Duration
 	clientLn         net.Listener
 	sshLn            net.Listener
+	psk              string
 
 	mu      sync.Mutex
 	sess    *miniSession
@@ -88,6 +90,11 @@ func (ms *miniSession) closeAllSSHStreams() {
 
 func newMiniServer(t *testing.T) *miniServer {
 	t.Helper()
+	return newMiniServerWithPSK(t, "")
+}
+
+func newMiniServerWithPSK(t *testing.T, psk string) *miniServer {
+	t.Helper()
 	clientLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen client: %v", err)
@@ -100,6 +107,7 @@ func newMiniServer(t *testing.T) *miniServer {
 		keepaliveTimeout: 5 * time.Second,
 		clientLn:         clientLn,
 		sshLn:            sshLn,
+		psk:              psk,
 		frameTx:          make(chan proto.Frame, 256),
 		stopped:          make(chan struct{}),
 	}
@@ -162,6 +170,35 @@ func (s *miniServer) handleClient(t *testing.T, conn net.Conn) {
 		writer:     bufio.NewWriter(conn),
 		sshStreams: make(map[uint32]chan []byte),
 	}
+
+	if s.psk != "" {
+		nonce, err := proto.GenerateAuthNonce()
+		if err != nil {
+			conn.Close()
+			return
+		}
+		if err := sess.sendFrame(&proto.Frame{Type: proto.FrameAuthChallenge, Data: nonce}); err != nil {
+			conn.Close()
+			return
+		}
+
+		resp, err := proto.ReadFrame(reader)
+		if err != nil {
+			conn.Close()
+			return
+		}
+		if resp.Type != proto.FrameAuthResponse {
+			sess.sendFrame(&proto.Frame{Type: proto.FrameError, Data: []byte("expected AUTH_RESPONSE")})
+			conn.Close()
+			return
+		}
+		if !proto.VerifyAuthProof(s.psk, nonce, resp.Data) {
+			sess.sendFrame(&proto.Frame{Type: proto.FrameError, Data: []byte("authentication failed")})
+			conn.Close()
+			return
+		}
+	}
+
 	ack := proto.Frame{Type: proto.FrameHelloACK}
 	sess.sendFrame(&ack)
 
@@ -262,6 +299,7 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 type miniClient struct {
 	serverAddr string
 	targetAddr string
+	psk        string
 
 	mu     sync.Mutex
 	conn   net.Conn
@@ -273,9 +311,14 @@ type miniClient struct {
 }
 
 func newMiniClient(serverAddr, targetAddr string) *miniClient {
+	return newMiniClientWithPSK(serverAddr, targetAddr, "")
+}
+
+func newMiniClientWithPSK(serverAddr, targetAddr, psk string) *miniClient {
 	return &miniClient{
 		serverAddr: serverAddr,
 		targetAddr: targetAddr,
+		psk:        psk,
 		localConns: make(map[uint32]net.Conn),
 	}
 }
@@ -310,6 +353,23 @@ func (c *miniClient) connect() error {
 	if err != nil {
 		conn.Close()
 		return err
+	}
+	if f.Type == proto.FrameAuthChallenge {
+		proof := proto.ComputeAuthProof(c.psk, f.Data)
+		if err := c.sendFrame(&proto.Frame{Type: proto.FrameAuthResponse, Data: proof}); err != nil {
+			conn.Close()
+			return err
+		}
+
+		f, err = proto.ReadFrame(reader)
+		if err != nil {
+			conn.Close()
+			return err
+		}
+	}
+	if f.Type == proto.FrameError {
+		conn.Close()
+		return fmt.Errorf("server error: %s", string(f.Data))
 	}
 	if f.Type != proto.FrameHelloACK {
 		conn.Close()
@@ -602,5 +662,40 @@ func TestClientReconnectRestoresService(t *testing.T) {
 	}
 	if !bytes.Equal(buf, msg) {
 		t.Fatalf("got %q, want %q", buf, msg)
+	}
+}
+
+func TestHandshakeAuthSuccess(t *testing.T) {
+	const psk = "test-psk"
+	srv := newMiniServerWithPSK(t, psk)
+	defer srv.stop()
+
+	cli := newMiniClientWithPSK(srv.clientLn.Addr().String(), "127.0.0.1:22", psk)
+	if err := cli.connect(); err != nil {
+		t.Fatalf("client connect with valid psk: %v", err)
+	}
+	defer cli.stop()
+}
+
+func TestHandshakeAuthRejectsWrongPSK(t *testing.T) {
+	srv := newMiniServerWithPSK(t, "server-psk")
+	defer srv.stop()
+
+	cli := newMiniClientWithPSK(srv.clientLn.Addr().String(), "127.0.0.1:22", "wrong-psk")
+	err := cli.connect()
+	if err == nil {
+		cli.stop()
+		t.Fatal("expected auth failure with wrong psk")
+	}
+	if !strings.Contains(err.Error(), "authentication failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	srv.mu.Lock()
+	sess := srv.sess
+	srv.mu.Unlock()
+	if sess != nil {
+		t.Fatal("server should not keep an active session after failed auth")
 	}
 }

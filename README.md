@@ -24,13 +24,13 @@ High-level flow:
 ### 1. Start server
 
 ```bash
-go run ./cmd/server --client-addr :9000 --ssh-addr :2222
+go run ./cmd/server --client-addr :9000 --ssh-addr :2222 --psk "change-me"
 ```
 
 ### 2. Start client (on machine with access to target sshd)
 
 ```bash
-go run ./cmd/client --server-addr <SERVER_IP>:9000 --target-addr 127.0.0.1:22
+go run ./cmd/client --server-addr <SERVER_IP>:9000 --target-addr 127.0.0.1:22 --psk "change-me"
 ```
 
 ### 3. Connect through tunnel
@@ -47,11 +47,13 @@ Server:
 - `--client-addr` or `SSHPUNCH_CLIENT_ADDR` (default `:9000`)
 - `--ssh-addr` or `SSHPUNCH_SSH_ADDR` (default `:2222`)
 - `--keepalive-timeout` (default `30s`)
+- `--psk` or `SSHPUNCH_PSK` (required)
 
 Client:
 - `--server-addr` or `SSHPUNCH_SERVER_ADDR` (required)
 - `--target-addr` or `SSHPUNCH_TARGET_ADDR` (default `127.0.0.1:22`)
 - `--keepalive` (default `10s`)
+- `--psk` or `SSHPUNCH_PSK` (required)
 
 ## Test
 
@@ -62,4 +64,5 @@ go test ./...
 ## Notes
 
 - Server and client must run compatible protocol versions. If frame format changes, deploy both together.
-- This project currently tunnels raw TCP bytes (suitable for SSH) and does not add encryption/authentication beyond what your transport/environment provides.
+- Handshake authentication now uses PSK challenge-response (`AUTH_CHALLENGE`/`AUTH_RESPONSE`) with random nonce and HMAC-SHA256 proof.
+- Transport payload is still raw TCP bytes (suitable for SSH); for confidentiality/integrity in transit, run this over a secure network or add transport encryption.

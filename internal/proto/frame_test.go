@@ -18,6 +18,8 @@ func TestFrameRoundtrip(t *testing.T) {
 		{"ssh_data", Frame{Type: FrameSSHData, StreamID: 7, Data: []byte("hello world")}},
 		{"ssh_close", Frame{Type: FrameSSHClose, StreamID: 7, Data: nil}},
 		{"error", Frame{Type: FrameError, StreamID: 0, Data: []byte("something went wrong")}},
+		{"auth_challenge", Frame{Type: FrameAuthChallenge, StreamID: 0, Data: []byte("nonce")}},
+		{"auth_response", Frame{Type: FrameAuthResponse, StreamID: 0, Data: []byte("proof")}},
 	}
 
 	for _, tc := range cases {
@@ -51,6 +53,8 @@ func TestMultipleFrames(t *testing.T) {
 	frames := []Frame{
 		{Type: FrameHello, StreamID: 0},
 		{Type: FrameHelloACK, StreamID: 0},
+		{Type: FrameAuthChallenge, StreamID: 0, Data: []byte("nonce")},
+		{Type: FrameAuthResponse, StreamID: 0, Data: []byte("proof")},
 		{Type: FrameSSHData, StreamID: 42, Data: []byte("SSH-2.0")},
 		{Type: FrameSSHClose, StreamID: 42},
 	}

@@ -1,6 +1,6 @@
 # sshpunch
 
-`sshpunch` is a lightweight reverse SSH TCP tunnel in Go.
+`sshpunch` is a lightweight reverse SSH TCP tunnel in Go, designed for SSH access in hole-punching style deployments (NAT/firewall traversal via an outbound client connection).
 
 It has two binaries:
 - `cmd/server`: public-facing endpoint that accepts SSH connections.
@@ -8,7 +8,7 @@ It has two binaries:
 
 ## How It Works
 
-The server and client keep one persistent framed TCP tunnel.
+The server and client keep one persistent framed TCP tunnel. This lets the client initiate outbound connectivity and keep the path open for inbound SSH sessions through the server.
 
 Each incoming SSH connection is assigned a unique `StreamID`. Frames (`OPEN_SSH`, `SSH_DATA`, `SSH_CLOSE`) carry that `StreamID`, so multiple SSH sessions can be multiplexed concurrently over the same client tunnel.
 

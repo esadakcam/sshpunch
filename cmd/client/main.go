@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/esad/proxtel/internal/proto"
+	"github.com/esad/sshpunch/internal/proto"
 )
 
 func envOrDefault(key, def string) string {
@@ -30,8 +30,8 @@ type client struct {
 	conn   net.Conn
 	writer *bufio.Writer
 
-	localMu   sync.Mutex
-	localConn net.Conn
+	localMu sync.RWMutex
+	locals  map[uint32]net.Conn
 }
 
 func (c *client) sendFrame(f *proto.Frame) error {
@@ -95,38 +95,65 @@ func (c *client) keepaliveLoop(done <-chan struct{}) {
 	}
 }
 
-func (c *client) openLocal() bool {
+func (c *client) openLocal(streamID uint32) net.Conn {
 	local, err := net.DialTimeout("tcp", c.targetAddr, 5*time.Second)
 	if err != nil {
-		log.Printf("[client] dial %s failed: %v", c.targetAddr, err)
-		c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose})
-		return false
+		log.Printf("[client] dial %s failed for stream %d: %v", c.targetAddr, streamID, err)
+		c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID})
+		return nil
 	}
 
 	c.localMu.Lock()
-	c.localConn = local
+	old := c.locals[streamID]
+	c.locals[streamID] = local
 	c.localMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 
-	log.Printf("[client] opened local conn to %s", c.targetAddr)
-	return true
+	log.Printf("[client] opened local conn to %s (stream=%d)", c.targetAddr, streamID)
+	return local
 }
 
-func (c *client) pumpLocal() {
+func (c *client) getLocal(streamID uint32) net.Conn {
+	c.localMu.RLock()
+	local := c.locals[streamID]
+	c.localMu.RUnlock()
+	return local
+}
+
+func (c *client) clearLocal(streamID uint32, expected net.Conn) {
 	c.localMu.Lock()
-	local := c.localConn
-	c.localMu.Unlock()
-	if local == nil {
+	local := c.locals[streamID]
+	if local == nil || (expected != nil && local != expected) {
+		c.localMu.Unlock()
 		return
 	}
+	delete(c.locals, streamID)
+	c.localMu.Unlock()
+	local.Close()
+}
 
-	defer func() {
+func (c *client) closeLocal(streamID uint32) {
+	c.clearLocal(streamID, nil)
+}
+
+func (c *client) closeAllLocals() {
+	c.localMu.Lock()
+	locals := make([]net.Conn, 0, len(c.locals))
+	for streamID, local := range c.locals {
+		delete(c.locals, streamID)
+		locals = append(locals, local)
+	}
+	c.localMu.Unlock()
+
+	for _, local := range locals {
 		local.Close()
-		c.localMu.Lock()
-		if c.localConn == local {
-			c.localConn = nil
-		}
-		c.localMu.Unlock()
-	}()
+	}
+}
+
+func (c *client) pumpLocal(streamID uint32, local net.Conn) {
+	defer c.clearLocal(streamID, local)
 
 	buf := make([]byte, proto.MaxPayloadSize)
 	for {
@@ -134,28 +161,19 @@ func (c *client) pumpLocal() {
 		if n > 0 {
 			payload := make([]byte, n)
 			copy(payload, buf[:n])
-			if sendErr := c.sendFrame(&proto.Frame{Type: proto.FrameSSHData, Data: payload}); sendErr != nil {
-				log.Printf("[client] send SSH_DATA failed: %v", sendErr)
+			if sendErr := c.sendFrame(&proto.Frame{Type: proto.FrameSSHData, StreamID: streamID, Data: payload}); sendErr != nil {
+				log.Printf("[client] send SSH_DATA failed for stream %d: %v", streamID, sendErr)
 				return
 			}
 		}
 		if err != nil {
 			if err != io.EOF {
-				log.Printf("[client] local read: %v", err)
+				log.Printf("[client] local read stream=%d: %v", streamID, err)
 			}
-			c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose})
+			c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID})
 			return
 		}
 	}
-}
-
-func (c *client) closeLocal() {
-	c.localMu.Lock()
-	if c.localConn != nil {
-		c.localConn.Close()
-		c.localConn = nil
-	}
-	c.localMu.Unlock()
 }
 
 func (c *client) readLoop() error {
@@ -168,22 +186,23 @@ func (c *client) readLoop() error {
 
 		switch f.Type {
 		case proto.FrameOpenSSH:
-			if c.openLocal() {
-				go c.pumpLocal()
+			local := c.openLocal(f.StreamID)
+			if local != nil {
+				go c.pumpLocal(f.StreamID, local)
 			}
 
 		case proto.FrameSSHData:
-			c.localMu.Lock()
-			local := c.localConn
-			c.localMu.Unlock()
+			local := c.getLocal(f.StreamID)
 			if local != nil {
 				if _, err := local.Write(f.Data); err != nil {
-					log.Printf("[client] local write: %v", err)
+					log.Printf("[client] local write stream=%d: %v", f.StreamID, err)
+					c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: f.StreamID})
+					c.closeLocal(f.StreamID)
 				}
 			}
 
 		case proto.FrameSSHClose:
-			c.closeLocal()
+			c.closeLocal(f.StreamID)
 
 		case proto.FrameError:
 			log.Printf("[client] server error: %s", string(f.Data))
@@ -214,23 +233,26 @@ func (c *client) run() {
 		close(done)
 
 		c.mu.Lock()
-		c.conn.Close()
+		if c.conn != nil {
+			c.conn.Close()
+			c.conn = nil
+		}
 		c.mu.Unlock()
 
-		c.closeLocal()
+		c.closeAllLocals()
 
 		log.Printf("[client] disconnected: %v (reconnecting...)", err)
 	}
 }
 
 func main() {
-	serverAddr := flag.String("server-addr", envOrDefault("PROXTEL_SERVER_ADDR", ""), "server client-listen address")
-	targetAddr := flag.String("target-addr", envOrDefault("PROXTEL_TARGET_ADDR", "127.0.0.1:22"), "local SSH target address")
+	serverAddr := flag.String("server-addr", envOrDefault("SSHPUNCH_SERVER_ADDR", ""), "server client-listen address")
+	targetAddr := flag.String("target-addr", envOrDefault("SSHPUNCH_TARGET_ADDR", "127.0.0.1:22"), "local SSH target address")
 	keepalive := flag.Duration("keepalive", 10*time.Second, "keepalive interval")
 	flag.Parse()
 
 	if *serverAddr == "" {
-		fmt.Fprintln(os.Stderr, "error: --server-addr is required (or set PROXTEL_SERVER_ADDR)")
+		fmt.Fprintln(os.Stderr, "error: --server-addr is required (or set SSHPUNCH_SERVER_ADDR)")
 		os.Exit(1)
 	}
 
@@ -238,6 +260,7 @@ func main() {
 		serverAddr: *serverAddr,
 		targetAddr: *targetAddr,
 		keepalive:  *keepalive,
+		locals:     make(map[uint32]net.Conn),
 	}
 
 	log.Printf("[client] starting: server=%s target=%s", c.serverAddr, c.targetAddr)

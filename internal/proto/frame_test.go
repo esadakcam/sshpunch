@@ -11,13 +11,13 @@ func TestFrameRoundtrip(t *testing.T) {
 		name  string
 		frame Frame
 	}{
-		{"hello", Frame{Type: FrameHello, Data: nil}},
-		{"hello_ack", Frame{Type: FrameHelloACK, Data: nil}},
-		{"keepalive", Frame{Type: FrameKeepalive, Data: nil}},
-		{"open_ssh", Frame{Type: FrameOpenSSH, Data: nil}},
-		{"ssh_data", Frame{Type: FrameSSHData, Data: []byte("hello world")}},
-		{"ssh_close", Frame{Type: FrameSSHClose, Data: nil}},
-		{"error", Frame{Type: FrameError, Data: []byte("something went wrong")}},
+		{"hello", Frame{Type: FrameHello, StreamID: 0, Data: nil}},
+		{"hello_ack", Frame{Type: FrameHelloACK, StreamID: 0, Data: nil}},
+		{"keepalive", Frame{Type: FrameKeepalive, StreamID: 0, Data: nil}},
+		{"open_ssh", Frame{Type: FrameOpenSSH, StreamID: 7, Data: nil}},
+		{"ssh_data", Frame{Type: FrameSSHData, StreamID: 7, Data: []byte("hello world")}},
+		{"ssh_close", Frame{Type: FrameSSHClose, StreamID: 7, Data: nil}},
+		{"error", Frame{Type: FrameError, StreamID: 0, Data: []byte("something went wrong")}},
 	}
 
 	for _, tc := range cases {
@@ -35,6 +35,9 @@ func TestFrameRoundtrip(t *testing.T) {
 			if got.Type != tc.frame.Type {
 				t.Errorf("type: got %v, want %v", got.Type, tc.frame.Type)
 			}
+			if got.StreamID != tc.frame.StreamID {
+				t.Errorf("stream_id: got %d, want %d", got.StreamID, tc.frame.StreamID)
+			}
 			if !bytes.Equal(got.Data, tc.frame.Data) {
 				t.Errorf("data: got %q, want %q", got.Data, tc.frame.Data)
 			}
@@ -46,10 +49,10 @@ func TestMultipleFrames(t *testing.T) {
 	var buf bytes.Buffer
 
 	frames := []Frame{
-		{Type: FrameHello},
-		{Type: FrameHelloACK},
-		{Type: FrameSSHData, Data: []byte("SSH-2.0")},
-		{Type: FrameSSHClose},
+		{Type: FrameHello, StreamID: 0},
+		{Type: FrameHelloACK, StreamID: 0},
+		{Type: FrameSSHData, StreamID: 42, Data: []byte("SSH-2.0")},
+		{Type: FrameSSHClose, StreamID: 42},
 	}
 
 	for i, f := range frames {
@@ -63,15 +66,15 @@ func TestMultipleFrames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode frame %d: %v", i, err)
 		}
-		if got.Type != want.Type || !bytes.Equal(got.Data, want.Data) {
-			t.Errorf("frame %d mismatch: got {%s %q}, want {%s %q}",
-				i, got.Type, got.Data, want.Type, want.Data)
+		if got.Type != want.Type || got.StreamID != want.StreamID || !bytes.Equal(got.Data, want.Data) {
+			t.Errorf("frame %d mismatch: got {%s stream=%d %q}, want {%s stream=%d %q}",
+				i, got.Type, got.StreamID, got.Data, want.Type, want.StreamID, want.Data)
 		}
 	}
 }
 
 func TestMalformedFrameType(t *testing.T) {
-	raw := []byte{0xFF, 0, 0, 0, 0}
+	raw := []byte{0xFF, 0, 0, 0, 0, 0, 0, 0, 0}
 	_, err := ReadFrame(bytes.NewReader(raw))
 	if err == nil {
 		t.Fatal("expected error for unknown frame type")
@@ -81,6 +84,7 @@ func TestMalformedFrameType(t *testing.T) {
 func TestMalformedPayloadTooLarge(t *testing.T) {
 	raw := []byte{
 		byte(FrameHello),
+		0, 0, 0, 0,
 		0xFF, 0xFF, 0xFF, 0xFF,
 	}
 	_, err := ReadFrame(bytes.NewReader(raw))
@@ -90,7 +94,7 @@ func TestMalformedPayloadTooLarge(t *testing.T) {
 }
 
 func TestTruncatedHeader(t *testing.T) {
-	raw := []byte{byte(FrameHello), 0, 0}
+	raw := []byte{byte(FrameHello), 0, 0, 0}
 	_, err := ReadFrame(bytes.NewReader(raw))
 	if err == nil {
 		t.Fatal("expected error for truncated header")
@@ -99,7 +103,7 @@ func TestTruncatedHeader(t *testing.T) {
 
 func TestTruncatedPayload(t *testing.T) {
 	var buf bytes.Buffer
-	f := Frame{Type: FrameSSHData, Data: []byte("hello")}
+	f := Frame{Type: FrameSSHData, StreamID: 1, Data: []byte("hello")}
 	f.Encode(&buf)
 
 	truncated := buf.Bytes()[:buf.Len()-1]

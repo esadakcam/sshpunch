@@ -1,8 +1,9 @@
-package proxtel_test
+package sshpunch_test
 
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -10,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/esad/proxtel/internal/proto"
+	"github.com/esad/sshpunch/internal/proto"
 )
 
 // miniServer is a minimal in-process server for integration tests.
@@ -23,16 +24,19 @@ type miniServer struct {
 	sess    *miniSession
 	frameTx chan proto.Frame
 
+	nextStreamID atomic.Uint32
+
 	stopOnce sync.Once
 	stopped  chan struct{}
 }
 
 type miniSession struct {
-	conn      net.Conn
-	writer    *bufio.Writer
-	mu        sync.Mutex
-	sshData   chan []byte
-	sshActive atomic.Bool
+	conn   net.Conn
+	writer *bufio.Writer
+	mu     sync.Mutex
+
+	streamsMu  sync.RWMutex
+	sshStreams map[uint32]chan []byte
 }
 
 func (ms *miniSession) sendFrame(f *proto.Frame) error {
@@ -42,6 +46,44 @@ func (ms *miniSession) sendFrame(f *proto.Frame) error {
 		return err
 	}
 	return ms.writer.Flush()
+}
+
+func (ms *miniSession) addSSHStream(streamID uint32, ch chan []byte) {
+	ms.streamsMu.Lock()
+	ms.sshStreams[streamID] = ch
+	ms.streamsMu.Unlock()
+}
+
+func (ms *miniSession) deliverSSHData(streamID uint32, data []byte) bool {
+	ms.streamsMu.RLock()
+	ch := ms.sshStreams[streamID]
+	if ch == nil {
+		ms.streamsMu.RUnlock()
+		return false
+	}
+	ch <- data
+	ms.streamsMu.RUnlock()
+	return true
+}
+
+func (ms *miniSession) closeSSHStream(streamID uint32) bool {
+	ms.streamsMu.Lock()
+	ch := ms.sshStreams[streamID]
+	if ch != nil {
+		delete(ms.sshStreams, streamID)
+		close(ch)
+	}
+	ms.streamsMu.Unlock()
+	return ch != nil
+}
+
+func (ms *miniSession) closeAllSSHStreams() {
+	ms.streamsMu.Lock()
+	for streamID, ch := range ms.sshStreams {
+		close(ch)
+		delete(ms.sshStreams, streamID)
+	}
+	ms.streamsMu.Unlock()
 }
 
 func newMiniServer(t *testing.T) *miniServer {
@@ -116,15 +158,21 @@ func (s *miniServer) handleClient(t *testing.T, conn net.Conn) {
 	}
 
 	sess := &miniSession{
-		conn:   conn,
-		writer: bufio.NewWriter(conn),
+		conn:       conn,
+		writer:     bufio.NewWriter(conn),
+		sshStreams: make(map[uint32]chan []byte),
 	}
 	ack := proto.Frame{Type: proto.FrameHelloACK}
 	sess.sendFrame(&ack)
 
 	s.mu.Lock()
+	old := s.sess
 	s.sess = sess
 	s.mu.Unlock()
+	if old != nil {
+		old.closeAllSSHStreams()
+		old.conn.Close()
+	}
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(s.keepaliveTimeout))
@@ -135,15 +183,9 @@ func (s *miniServer) handleClient(t *testing.T, conn net.Conn) {
 		switch f.Type {
 		case proto.FrameKeepalive:
 		case proto.FrameSSHData:
-			if sess.sshData != nil {
-				sess.sshData <- f.Data
-			}
+			sess.deliverSSHData(f.StreamID, f.Data)
 		case proto.FrameSSHClose:
-			if sess.sshData != nil {
-				close(sess.sshData)
-				sess.sshData = nil
-				sess.sshActive.Store(false)
-			}
+			sess.closeSSHStream(f.StreamID)
 		}
 	}
 
@@ -152,6 +194,7 @@ func (s *miniServer) handleClient(t *testing.T, conn net.Conn) {
 		s.sess = nil
 	}
 	s.mu.Unlock()
+	sess.closeAllSSHStreams()
 	conn.Close()
 }
 
@@ -176,14 +219,11 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 		return
 	}
 
-	if !sess.sshActive.CompareAndSwap(false, true) {
-		return
-	}
-
+	streamID := s.nextStreamID.Add(1)
 	dataCh := make(chan []byte, 64)
-	sess.sshData = dataCh
+	sess.addSSHStream(streamID, dataCh)
 
-	s.frameTx <- proto.Frame{Type: proto.FrameOpenSSH}
+	s.frameTx <- proto.Frame{Type: proto.FrameOpenSSH, StreamID: streamID}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -196,10 +236,10 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 			if n > 0 {
 				payload := make([]byte, n)
 				copy(payload, buf[:n])
-				s.frameTx <- proto.Frame{Type: proto.FrameSSHData, Data: payload}
+				s.frameTx <- proto.Frame{Type: proto.FrameSSHData, StreamID: streamID, Data: payload}
 			}
 			if err != nil {
-				s.frameTx <- proto.Frame{Type: proto.FrameSSHClose}
+				s.frameTx <- proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID}
 				return
 			}
 		}
@@ -215,6 +255,7 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 	}()
 
 	wg.Wait()
+	sess.closeSSHStream(streamID)
 }
 
 // miniClient is a minimal in-process client for integration tests.
@@ -227,17 +268,15 @@ type miniClient struct {
 	writer *bufio.Writer
 	reader *bufio.Reader
 
-	localMu   sync.Mutex
-	localConn net.Conn
-
-	done chan struct{}
+	localMu    sync.RWMutex
+	localConns map[uint32]net.Conn
 }
 
 func newMiniClient(serverAddr, targetAddr string) *miniClient {
 	return &miniClient{
 		serverAddr: serverAddr,
 		targetAddr: targetAddr,
-		done:       make(chan struct{}),
+		localConns: make(map[uint32]net.Conn),
 	}
 }
 
@@ -279,6 +318,48 @@ func (c *miniClient) connect() error {
 	return nil
 }
 
+func (c *miniClient) getLocal(streamID uint32) net.Conn {
+	c.localMu.RLock()
+	local := c.localConns[streamID]
+	c.localMu.RUnlock()
+	return local
+}
+
+func (c *miniClient) setLocal(streamID uint32, local net.Conn) {
+	c.localMu.Lock()
+	old := c.localConns[streamID]
+	c.localConns[streamID] = local
+	c.localMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+}
+
+func (c *miniClient) clearLocal(streamID uint32, expected net.Conn) {
+	c.localMu.Lock()
+	local := c.localConns[streamID]
+	if local == nil || (expected != nil && local != expected) {
+		c.localMu.Unlock()
+		return
+	}
+	delete(c.localConns, streamID)
+	c.localMu.Unlock()
+	local.Close()
+}
+
+func (c *miniClient) closeAllLocals() {
+	c.localMu.Lock()
+	locals := make([]net.Conn, 0, len(c.localConns))
+	for streamID, local := range c.localConns {
+		delete(c.localConns, streamID)
+		locals = append(locals, local)
+	}
+	c.localMu.Unlock()
+	for _, local := range locals {
+		local.Close()
+	}
+}
+
 func (c *miniClient) readLoop() {
 	reader := c.reader
 	for {
@@ -290,50 +371,39 @@ func (c *miniClient) readLoop() {
 		case proto.FrameOpenSSH:
 			local, err := net.DialTimeout("tcp", c.targetAddr, 2*time.Second)
 			if err != nil {
-				c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose})
+				c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: f.StreamID})
 				continue
 			}
-			c.localMu.Lock()
-			c.localConn = local
-			c.localMu.Unlock()
-			go c.pumpLocal(local)
+			c.setLocal(f.StreamID, local)
+			go c.pumpLocal(f.StreamID, local)
 
 		case proto.FrameSSHData:
-			c.localMu.Lock()
-			local := c.localConn
-			c.localMu.Unlock()
+			local := c.getLocal(f.StreamID)
 			if local != nil {
-				local.Write(f.Data)
+				if _, err := local.Write(f.Data); err != nil {
+					c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: f.StreamID})
+					c.clearLocal(f.StreamID, nil)
+				}
 			}
 
 		case proto.FrameSSHClose:
-			c.localMu.Lock()
-			if c.localConn != nil {
-				c.localConn.Close()
-				c.localConn = nil
-			}
-			c.localMu.Unlock()
+			c.clearLocal(f.StreamID, nil)
 		}
 	}
 }
 
-func (c *miniClient) pumpLocal(local net.Conn) {
-	defer local.Close()
+func (c *miniClient) pumpLocal(streamID uint32, local net.Conn) {
+	defer c.clearLocal(streamID, local)
 	buf := make([]byte, 32*1024)
 	for {
 		n, err := local.Read(buf)
 		if n > 0 {
 			payload := make([]byte, n)
 			copy(payload, buf[:n])
-			c.sendFrame(&proto.Frame{Type: proto.FrameSSHData, Data: payload})
+			c.sendFrame(&proto.Frame{Type: proto.FrameSSHData, StreamID: streamID, Data: payload})
 		}
 		if err != nil {
-			c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose})
-			c.localMu.Lock()
-			if c.localConn == local {
-				c.localConn = nil
-			}
-			c.localMu.Unlock()
+			c.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID})
 			return
 		}
 	}
@@ -345,6 +415,7 @@ func (c *miniClient) stop() {
 		c.conn.Close()
 	}
 	c.mu.Unlock()
+	c.closeAllLocals()
 }
 
 // echoServer acts as a fake SSH server that echoes back everything it receives.
@@ -407,6 +478,69 @@ func TestEndToEndEchoRelay(t *testing.T) {
 	}
 }
 
+func TestConcurrentSSHConnections(t *testing.T) {
+	echo := echoServer(t)
+	defer echo.Close()
+
+	srv := newMiniServer(t)
+	defer srv.stop()
+
+	cli := newMiniClient(srv.clientLn.Addr().String(), echo.Addr().String())
+	if err := cli.connect(); err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer cli.stop()
+	go cli.readLoop()
+
+	time.Sleep(50 * time.Millisecond)
+
+	sshConn1, err := net.DialTimeout("tcp", srv.sshLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("ssh dial #1: %v", err)
+	}
+	defer sshConn1.Close()
+
+	sshConn2, err := net.DialTimeout("tcp", srv.sshLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("ssh dial #2: %v", err)
+	}
+	defer sshConn2.Close()
+
+	type result struct {
+		name string
+		err  error
+	}
+	resCh := make(chan result, 2)
+
+	run := func(name string, conn net.Conn, msg []byte) {
+		if _, err := conn.Write(msg); err != nil {
+			resCh <- result{name: name, err: fmt.Errorf("write: %w", err)}
+			return
+		}
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			resCh <- result{name: name, err: fmt.Errorf("read: %w", err)}
+			return
+		}
+		if !bytes.Equal(buf, msg) {
+			resCh <- result{name: name, err: fmt.Errorf("mismatch: got %q want %q", buf, msg)}
+			return
+		}
+		resCh <- result{name: name, err: nil}
+	}
+
+	go run("conn1", sshConn1, []byte("hello-from-conn-1"))
+	go run("conn2", sshConn2, []byte("hello-from-conn-2"))
+
+	for i := 0; i < 2; i++ {
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("%s failed: %v", res.name, res.err)
+		}
+	}
+}
+
 func TestNoActiveClientRejectsSSH(t *testing.T) {
 	srv := newMiniServer(t)
 	defer srv.stop()
@@ -457,7 +591,9 @@ func TestClientReconnectRestoresService(t *testing.T) {
 	defer sshConn.Close()
 
 	msg := []byte("after-reconnect")
-	sshConn.Write(msg)
+	if _, err := sshConn.Write(msg); err != nil {
+		t.Fatalf("write after reconnect: %v", err)
+	}
 
 	sshConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	buf := make([]byte, len(msg))

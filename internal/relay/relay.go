@@ -6,12 +6,12 @@ import (
 	"net"
 	"sync"
 
-	"github.com/esad/proxtel/internal/proto"
+	"github.com/esad/sshpunch/internal/proto"
 )
 
 // Shuttle copies raw bytes bidirectionally between a TCP connection and a
 // framed tunnel. It blocks until both directions are done.
-func Shuttle(conn net.Conn, frameTx chan<- proto.Frame, frameRx <-chan []byte) {
+func Shuttle(conn net.Conn, sendFrame func(proto.Frame) error, frameRx <-chan []byte, streamID uint32) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -23,13 +23,18 @@ func Shuttle(conn net.Conn, frameTx chan<- proto.Frame, frameRx <-chan []byte) {
 			if n > 0 {
 				payload := make([]byte, n)
 				copy(payload, buf[:n])
-				frameTx <- proto.Frame{Type: proto.FrameSSHData, Data: payload}
+				if err := sendFrame(proto.Frame{Type: proto.FrameSSHData, StreamID: streamID, Data: payload}); err != nil {
+					log.Printf("[relay] send SSH_DATA frame: %v", err)
+					return
+				}
 			}
 			if err != nil {
 				if err != io.EOF {
 					log.Printf("[relay] read from tcp: %v", err)
 				}
-				frameTx <- proto.Frame{Type: proto.FrameSSHClose}
+				if err := sendFrame(proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID}); err != nil {
+					log.Printf("[relay] send SSH_CLOSE frame: %v", err)
+				}
 				return
 			}
 		}

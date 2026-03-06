@@ -40,19 +40,21 @@ func (ft FrameType) String() string {
 }
 
 const (
-	HeaderSize     = 5         // 1 (type) + 4 (length)
+	HeaderSize     = 9 // 1 (type) + 4 (stream id) + 4 (length)
 	MaxPayloadSize = 64 * 1024
 )
 
 type Frame struct {
-	Type FrameType
-	Data []byte
+	Type     FrameType
+	StreamID uint32
+	Data     []byte
 }
 
 func (f *Frame) Encode(w io.Writer) error {
 	hdr := make([]byte, HeaderSize)
 	hdr[0] = byte(f.Type)
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(f.Data)))
+	binary.BigEndian.PutUint32(hdr[1:5], f.StreamID)
+	binary.BigEndian.PutUint32(hdr[5:9], uint32(len(f.Data)))
 	if _, err := w.Write(hdr); err != nil {
 		return fmt.Errorf("write header: %w", err)
 	}
@@ -74,8 +76,9 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 	if ft < FrameHello || ft > FrameError {
 		return nil, fmt.Errorf("unknown frame type: 0x%02x", hdr[0])
 	}
+	streamID := binary.BigEndian.Uint32(hdr[1:5])
 
-	length := binary.BigEndian.Uint32(hdr[1:5])
+	length := binary.BigEndian.Uint32(hdr[5:9])
 
 	if length > MaxPayloadSize {
 		return nil, fmt.Errorf("payload too large: %d > %d", length, MaxPayloadSize)
@@ -89,5 +92,5 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 		}
 	}
 
-	return &Frame{Type: ft, Data: data}, nil
+	return &Frame{Type: ft, StreamID: streamID, Data: data}, nil
 }

@@ -3,8 +3,13 @@
 `sshpunch` is a lightweight reverse SSH TCP tunnel in Go, designed for SSH access in hole-punching style deployments (NAT/firewall traversal via an outbound client connection).
 
 It has two binaries:
+
 - `cmd/server`: public-facing endpoint that accepts SSH connections.
 - `cmd/client`: outbound agent that connects to the server and forwards traffic to a local SSH target (usually `127.0.0.1:22`).
+
+## Important
+
+Running sshpunch exposes your machine's SSH daemon to the internet. At a minimum, disable password and keyboard-interactive authentication and allow only public-key authentication.
 
 ## How It Works
 
@@ -13,6 +18,7 @@ The server and client keep one persistent framed TCP tunnel. This lets the clien
 Each incoming SSH connection is assigned a unique `StreamID`. Frames (`OPEN_SSH`, `SSH_DATA`, `SSH_CLOSE`) carry that `StreamID`, so multiple SSH sessions can be multiplexed concurrently over the same client tunnel.
 
 High-level flow:
+
 1. SSH user connects to server `--ssh-addr`.
 2. Server allocates `StreamID` and sends `OPEN_SSH(StreamID)` to client.
 3. Client opens local TCP connection to `--target-addr` and binds it to `StreamID`.
@@ -44,12 +50,14 @@ Multiple SSH connections can be opened in parallel; each will use a separate str
 ## Configuration
 
 Server:
+
 - `--client-addr` or `SSHPUNCH_CLIENT_ADDR` (default `:9000`)
 - `--ssh-addr` or `SSHPUNCH_SSH_ADDR` (default `:2222`)
 - `--keepalive-timeout` (default `30s`)
 - `--psk` or `SSHPUNCH_PSK` (required)
 
 Client:
+
 - `--server-addr` or `SSHPUNCH_SERVER_ADDR` (required)
 - `--target-addr` or `SSHPUNCH_TARGET_ADDR` (default `127.0.0.1:22`)
 - `--keepalive` (default `10s`)

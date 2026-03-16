@@ -19,14 +19,16 @@ import (
 type miniServer struct {
 	keepaliveTimeout time.Duration
 	clientLn         net.Listener
-	sshLn            net.Listener
+	sshLn            net.Listener // main SSH listener
 	psk              string
 
-	mu      sync.Mutex
-	sess    *miniSession
-	frameTx chan proto.Frame
+	clientsMu    sync.RWMutex
+	clients      map[string]*miniSession // client addr -> session
 
 	nextStreamID atomic.Uint32
+
+	portMu sync.Mutex
+	sshListeners map[int]net.Listener // port -> listener (per-client)
 
 	stopOnce sync.Once
 	stopped  chan struct{}
@@ -39,6 +41,9 @@ type miniSession struct {
 
 	streamsMu  sync.RWMutex
 	sshStreams map[uint32]chan []byte
+
+	sshListener net.Listener
+	sshPort     int
 }
 
 func (ms *miniSession) sendFrame(f *proto.Frame) error {
@@ -108,12 +113,12 @@ func newMiniServerWithPSK(t *testing.T, psk string) *miniServer {
 		clientLn:         clientLn,
 		sshLn:            sshLn,
 		psk:              psk,
-		frameTx:          make(chan proto.Frame, 256),
+		clients:          make(map[string]*miniSession),
+		sshListeners:     make(map[int]net.Listener),
 		stopped:          make(chan struct{}),
 	}
 	go s.acceptClients(t)
 	go s.acceptSSH(t)
-	go s.writerLoop()
 	return s
 }
 
@@ -123,22 +128,6 @@ func (s *miniServer) stop() {
 		s.clientLn.Close()
 		s.sshLn.Close()
 	})
-}
-
-func (s *miniServer) writerLoop() {
-	for {
-		select {
-		case <-s.stopped:
-			return
-		case f := <-s.frameTx:
-			s.mu.Lock()
-			sess := s.sess
-			s.mu.Unlock()
-			if sess != nil {
-				sess.sendFrame(&f)
-			}
-		}
-	}
 }
 
 func (s *miniServer) acceptClients(t *testing.T) {
@@ -202,14 +191,16 @@ func (s *miniServer) handleClient(t *testing.T, conn net.Conn) {
 	ack := proto.Frame{Type: proto.FrameHelloACK}
 	sess.sendFrame(&ack)
 
-	s.mu.Lock()
-	old := s.sess
-	s.sess = sess
-	s.mu.Unlock()
-	if old != nil {
-		old.closeAllSSHStreams()
-		old.conn.Close()
-	}
+	// Allocate a dedicated SSH port for this client
+	_ = s.allocateClientSSHPort(sess)
+
+	// Register this client
+	s.clientsMu.Lock()
+	s.clients[conn.RemoteAddr().String()] = sess
+	s.clientsMu.Unlock()
+
+	// Start accepting SSH connections on this client's dedicated port
+	go s.serveClientSSH(sess)
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(s.keepaliveTimeout))
@@ -226,11 +217,11 @@ func (s *miniServer) handleClient(t *testing.T, conn net.Conn) {
 		}
 	}
 
-	s.mu.Lock()
-	if s.sess == sess {
-		s.sess = nil
-	}
-	s.mu.Unlock()
+	s.clientsMu.Lock()
+	delete(s.clients, conn.RemoteAddr().String())
+	s.clientsMu.Unlock()
+
+	s.deallocateClientSSHPort(sess)
 	sess.closeAllSSHStreams()
 	conn.Close()
 }
@@ -242,16 +233,25 @@ func (s *miniServer) acceptSSH(t *testing.T) {
 		if err != nil {
 			return
 		}
-		go s.handleSSH(conn)
+		// Main SSH listener: reject connections when no client is active
+		s.clientsMu.RLock()
+		hasClient := len(s.clients) > 0
+		s.clientsMu.RUnlock()
+		if !hasClient {
+			conn.Close()
+			continue
+		}
+		// This shouldn't happen in the multi-client design, but for backwards compat
+		// we close connections to the main listener
+		conn.Close()
 	}
 }
 
 func (s *miniServer) handleSSH(conn net.Conn) {
 	defer conn.Close()
 
-	s.mu.Lock()
-	sess := s.sess
-	s.mu.Unlock()
+	// Find the client session for this SSH connection
+	sess := s.findSessionForSSHPort(conn.LocalAddr().(*net.TCPAddr).Port)
 	if sess == nil {
 		return
 	}
@@ -260,7 +260,10 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 	dataCh := make(chan []byte, 64)
 	sess.addSSHStream(streamID, dataCh)
 
-	s.frameTx <- proto.Frame{Type: proto.FrameOpenSSH, StreamID: streamID}
+	if err := sess.sendFrame(&proto.Frame{Type: proto.FrameOpenSSH, StreamID: streamID}); err != nil {
+		sess.closeSSHStream(streamID)
+		return
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -273,10 +276,12 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 			if n > 0 {
 				payload := make([]byte, n)
 				copy(payload, buf[:n])
-				s.frameTx <- proto.Frame{Type: proto.FrameSSHData, StreamID: streamID, Data: payload}
+				if sendErr := sess.sendFrame(&proto.Frame{Type: proto.FrameSSHData, StreamID: streamID, Data: payload}); sendErr != nil {
+					return
+				}
 			}
 			if err != nil {
-				s.frameTx <- proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID}
+				sess.sendFrame(&proto.Frame{Type: proto.FrameSSHClose, StreamID: streamID})
 				return
 			}
 		}
@@ -293,6 +298,90 @@ func (s *miniServer) handleSSH(conn net.Conn) {
 
 	wg.Wait()
 	sess.closeSSHStream(streamID)
+}
+
+// allocateClientSSHPort creates a dedicated TCP listener for a client's SSH connections
+func (s *miniServer) allocateClientSSHPort(sess *miniSession) int {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+
+	// Find an available port starting from 10000
+	for port := 10000; port < 65535; port++ {
+		if _, used := s.sshListeners[port]; used {
+			continue
+		}
+
+		// Try to listen on this port
+		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue // Try next port
+		}
+
+		s.sshListeners[port] = listener
+		sess.sshListener = listener
+		sess.sshPort = port
+
+		return port
+	}
+
+	return 0
+}
+
+// deallocateClientSSHPort closes and removes the client's SSH listener
+func (s *miniServer) deallocateClientSSHPort(sess *miniSession) {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+
+	if sess.sshListener != nil {
+		sess.sshListener.Close()
+	}
+	if sess.sshPort != 0 {
+		delete(s.sshListeners, sess.sshPort)
+	}
+}
+
+// findSessionForSSHPort finds the client session associated with a given SSH port
+func (s *miniServer) findSessionForSSHPort(port int) *miniSession {
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+
+	for _, sess := range s.clients {
+		if sess.sshPort == port {
+			return sess
+		}
+	}
+	return nil
+}
+
+// serveClientSSH starts accepting SSH connections on the client's dedicated port
+func (s *miniServer) serveClientSSH(sess *miniSession) {
+	for {
+		conn, err := sess.sshListener.Accept()
+		if err != nil {
+			return
+		}
+		go s.handleSSH(conn)
+	}
+}
+
+// getFirstClientSSHPort returns the SSH port of the first connected client (for tests)
+func (s *miniServer) getFirstClientSSHPort() int {
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+	for _, sess := range s.clients {
+		return sess.sshPort
+	}
+	return 0
+}
+
+// getClientSSHPort returns the SSH port of a specific client by address
+func (s *miniServer) getClientSSHPort(clientAddr string) int {
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+	if sess, ok := s.clients[clientAddr]; ok {
+		return sess.sshPort
+	}
+	return 0
 }
 
 // miniClient is a minimal in-process client for integration tests.
@@ -516,7 +605,12 @@ func TestEndToEndEchoRelay(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	sshConn, err := net.DialTimeout("tcp", srv.sshLn.Addr().String(), 2*time.Second)
+	sshPort := srv.getFirstClientSSHPort()
+	if sshPort == 0 {
+		t.Fatal("no client SSH port available")
+	}
+
+	sshConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", sshPort), 2*time.Second)
 	if err != nil {
 		t.Fatalf("ssh dial: %v", err)
 	}
@@ -554,13 +648,18 @@ func TestConcurrentSSHConnections(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	sshConn1, err := net.DialTimeout("tcp", srv.sshLn.Addr().String(), 2*time.Second)
+	sshPort := srv.getFirstClientSSHPort()
+	if sshPort == 0 {
+		t.Fatal("no client SSH port available")
+	}
+
+	sshConn1, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", sshPort), 2*time.Second)
 	if err != nil {
 		t.Fatalf("ssh dial #1: %v", err)
 	}
 	defer sshConn1.Close()
 
-	sshConn2, err := net.DialTimeout("tcp", srv.sshLn.Addr().String(), 2*time.Second)
+	sshConn2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", sshPort), 2*time.Second)
 	if err != nil {
 		t.Fatalf("ssh dial #2: %v", err)
 	}
@@ -619,6 +718,118 @@ func TestNoActiveClientRejectsSSH(t *testing.T) {
 	}
 }
 
+func TestMultipleConcurrentClients(t *testing.T) {
+	// Create two separate echo servers for two clients
+	echo1 := echoServer(t)
+	defer echo1.Close()
+
+	echo2 := echoServer(t)
+	defer echo2.Close()
+
+	srv := newMiniServer(t)
+	defer srv.stop()
+
+	// Connect first client
+	cli1 := newMiniClient(srv.clientLn.Addr().String(), echo1.Addr().String())
+	if err := cli1.connect(); err != nil {
+		t.Fatalf("cli1 connect: %v", err)
+	}
+	defer cli1.stop()
+	go cli1.readLoop()
+
+	time.Sleep(50 * time.Millisecond)
+
+	// Get first client's SSH port and store it
+	var cli1Port, cli2Port int
+	srv.clientsMu.RLock()
+	for _, sess := range srv.clients {
+		cli1Port = sess.sshPort
+		break
+	}
+	srv.clientsMu.RUnlock()
+
+	if cli1Port == 0 {
+		t.Fatal("no SSH port for client 1")
+	}
+
+	// Connect second client - this should get a different port
+	cli2 := newMiniClient(srv.clientLn.Addr().String(), echo2.Addr().String())
+	if err := cli2.connect(); err != nil {
+		t.Fatalf("cli2 connect: %v", err)
+	}
+	defer cli2.stop()
+	go cli2.readLoop()
+
+	time.Sleep(50 * time.Millisecond)
+
+	// Get both clients' ports - they should be different
+	srv.clientsMu.RLock()
+	clientCount := len(srv.clients)
+	for _, sess := range srv.clients {
+		if sess.sshPort != cli1Port && cli2Port == 0 {
+			cli2Port = sess.sshPort
+		}
+	}
+	srv.clientsMu.RUnlock()
+
+	if clientCount != 2 {
+		t.Fatalf("expected 2 concurrent clients, got %d", clientCount)
+	}
+	if cli2Port == 0 {
+		t.Fatal("no SSH port for client 2")
+	}
+	if cli1Port == cli2Port {
+		t.Fatalf("clients should have different ports: both got %d", cli1Port)
+	}
+
+	// Both clients should be able to handle SSH connections simultaneously
+	// Test client 1
+	sshConn1, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", cli1Port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial client 1: %v", err)
+	}
+	defer sshConn1.Close()
+
+	// Test client 2
+	sshConn2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", cli2Port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial client 2: %v", err)
+	}
+	defer sshConn2.Close()
+
+	// Both connections should work
+	msg1 := []byte("hello-from-client-1")
+	msg2 := []byte("hello-from-client-2")
+
+	if _, err := sshConn1.Write(msg1); err != nil {
+		t.Fatalf("write to client 1: %v", err)
+	}
+	if _, err := sshConn2.Write(msg2); err != nil {
+		t.Fatalf("write to client 2: %v", err)
+	}
+
+	sshConn1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	sshConn2.SetReadDeadline(time.Now().Add(3 * time.Second))
+
+	buf1 := make([]byte, len(msg1))
+	buf2 := make([]byte, len(msg2))
+
+	n1, err := io.ReadFull(sshConn1, buf1)
+	if err != nil {
+		t.Fatalf("read from client 1: %v (got %d bytes)", err, n1)
+	}
+	if !bytes.Equal(buf1, msg1) {
+		t.Fatalf("echo mismatch for client 1: got %q, want %q", buf1, msg1)
+	}
+
+	n2, err := io.ReadFull(sshConn2, buf2)
+	if err != nil {
+		t.Fatalf("read from client 2: %v (got %d bytes)", err, n2)
+	}
+	if !bytes.Equal(buf2, msg2) {
+		t.Fatalf("echo mismatch for client 2: got %q, want %q", buf2, msg2)
+	}
+}
 func TestClientReconnectRestoresService(t *testing.T) {
 	echo := echoServer(t)
 	defer echo.Close()
@@ -644,7 +855,12 @@ func TestClientReconnectRestoresService(t *testing.T) {
 	go cli2.readLoop()
 	time.Sleep(50 * time.Millisecond)
 
-	sshConn, err := net.DialTimeout("tcp", srv.sshLn.Addr().String(), 2*time.Second)
+	sshPort := srv.getFirstClientSSHPort()
+	if sshPort == 0 {
+		t.Fatal("no client SSH port available")
+	}
+
+	sshConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", sshPort), 2*time.Second)
 	if err != nil {
 		t.Fatalf("ssh dial: %v", err)
 	}
@@ -692,10 +908,10 @@ func TestHandshakeAuthRejectsWrongPSK(t *testing.T) {
 	}
 
 	time.Sleep(50 * time.Millisecond)
-	srv.mu.Lock()
-	sess := srv.sess
-	srv.mu.Unlock()
-	if sess != nil {
-		t.Fatal("server should not keep an active session after failed auth")
+	srv.clientsMu.Lock()
+	count := len(srv.clients)
+	srv.clientsMu.Unlock()
+	if count != 0 {
+		t.Fatal("server should not keep any clients after failed auth")
 	}
 }

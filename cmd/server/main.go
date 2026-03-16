@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -28,6 +29,10 @@ type clientSession struct {
 
 	streamsMu  sync.RWMutex
 	sshStreams map[uint32]chan []byte // stream id -> data flowing from server toward client's local sshd
+
+	// client-specific SSH listener
+	sshListener net.Listener
+	sshPort     int
 }
 
 func (cs *clientSession) sendFrame(f *proto.Frame) error {
@@ -81,12 +86,24 @@ type server struct {
 	keepaliveTimeout time.Duration
 	psk              string
 
-	active       atomic.Pointer[clientSession]
+	clientsMu    sync.RWMutex
+	clients      map[string]*clientSession // client addr -> session
+
+	nextClientID atomic.Uint64
 	nextStreamID atomic.Uint32
+
+	// port allocation for per-client SSH listeners
+	portMu       sync.Mutex
+	sshListeners map[int]net.Listener // port -> listener
 }
 
 func newServer(keepaliveTimeout time.Duration, psk string) *server {
-	return &server{keepaliveTimeout: keepaliveTimeout, psk: psk}
+	return &server{
+		keepaliveTimeout: keepaliveTimeout,
+		psk:              psk,
+		clients:          make(map[string]*clientSession),
+		sshListeners:     make(map[int]net.Listener),
+	}
 }
 
 func (s *server) handleClient(conn net.Conn) {
@@ -144,14 +161,22 @@ func (s *server) handleClient(conn net.Conn) {
 		return
 	}
 
-	old := s.active.Swap(sess)
-	if old != nil {
-		log.Printf("[server] replaced previous client session")
-		old.closeAllSSHStreams()
-		old.conn.Close()
+	// Allocate a dedicated SSH port for this client
+	port, err := s.allocateClientSSHPort(sess)
+	if err != nil {
+		log.Printf("[server] failed to allocate SSH port for %s: %v", remote, err)
+		return
 	}
 
-	log.Printf("[server] client %s active", remote)
+	// Register this client
+	s.clientsMu.Lock()
+	s.clients[remote] = sess
+	s.clientsMu.Unlock()
+
+	// Start listening for SSH connections on this client's dedicated port
+	go s.serveClientSSH(sess)
+
+	log.Printf("[server] client %s active on SSH port %d", remote, port)
 
 	for {
 		conn.SetReadDeadline(time.Now().Add(s.keepaliveTimeout))
@@ -176,7 +201,11 @@ func (s *server) handleClient(conn net.Conn) {
 		}
 	}
 
-	s.active.CompareAndSwap(sess, nil)
+	s.clientsMu.Lock()
+	delete(s.clients, remote)
+	s.clientsMu.Unlock()
+
+	s.deallocateClientSSHPort(sess)
 	sess.closeAllSSHStreams()
 	log.Printf("[server] client %s disconnected", remote)
 }
@@ -185,9 +214,11 @@ func (s *server) handleSSH(conn net.Conn) {
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 
-	sess := s.active.Load()
+	// Find the client session for this SSH connection
+	// The SSH connection comes in on a port that's bound to a specific client
+	sess, sshPort := s.findSessionForSSHPort(conn.LocalAddr().(*net.TCPAddr).Port)
 	if sess == nil {
-		log.Printf("[server] SSH from %s rejected: no active client", remote)
+		log.Printf("[server] SSH from %s rejected: no client for port %d", remote, sshPort)
 		return
 	}
 
@@ -195,7 +226,7 @@ func (s *server) handleSSH(conn net.Conn) {
 	dataCh := make(chan []byte, 64)
 	sess.addSSHStream(streamID, dataCh)
 
-	log.Printf("[server] SSH conn from %s stream=%d", remote, streamID)
+	log.Printf("[server] SSH conn from %s to client port %d stream=%d", remote, sshPort, streamID)
 
 	if err := sess.sendFrame(&proto.Frame{Type: proto.FrameOpenSSH, StreamID: streamID}); err != nil {
 		log.Printf("[server] failed to open stream %d for %s: %v", streamID, remote, err)
@@ -209,6 +240,72 @@ func (s *server) handleSSH(conn net.Conn) {
 
 	sess.closeSSHStream(streamID)
 	log.Printf("[server] SSH conn from %s stream=%d closed", remote, streamID)
+}
+
+// allocateClientSSHPort creates a dedicated TCP listener for a client's SSH connections
+func (s *server) allocateClientSSHPort(sess *clientSession) (int, error) {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+
+	// Find an available port starting from 10000
+	for port := 10000; port < 65535; port++ {
+		if _, used := s.sshListeners[port]; used {
+			continue
+		}
+
+		// Try to listen on this port
+		listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			continue // Try next port
+		}
+
+		s.sshListeners[port] = listener
+		sess.sshListener = listener
+		sess.sshPort = port
+
+		log.Printf("[server] allocated SSH port %d for client", port)
+		return port, nil
+	}
+
+	return 0, fmt.Errorf("no available ports")
+}
+
+// deallocateClientSSHPort closes and removes the client's SSH listener
+func (s *server) deallocateClientSSHPort(sess *clientSession) {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+
+	if sess.sshListener != nil {
+		sess.sshListener.Close()
+	}
+	if sess.sshPort != 0 {
+		delete(s.sshListeners, sess.sshPort)
+	}
+}
+
+// findSessionForSSHPort finds the client session associated with a given SSH port
+func (s *server) findSessionForSSHPort(port int) (*clientSession, int) {
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+
+	for _, sess := range s.clients {
+		if sess.sshPort == port {
+			return sess, port
+		}
+	}
+	return nil, 0
+}
+
+// serveClientSSH starts accepting SSH connections on the client's dedicated port
+func (s *server) serveClientSSH(sess *clientSession) {
+	for {
+		conn, err := sess.sshListener.Accept()
+		if err != nil {
+			log.Printf("[server] SSH accept for client port %d: %v", sess.sshPort, err)
+			return
+		}
+		go s.handleSSH(conn)
+	}
 }
 
 func main() {

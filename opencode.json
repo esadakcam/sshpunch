@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama",
+      "options": {
+        "baseURL": "https://3ak34ttg0z3yjt-11434.proxy.runpod.net/v1"
+      },
+      "models": {
+        "qwen35-opencode": {
+	        "name": "qwen35-opencode",
+		"limit": {
+			"context":65536,
+			"output": 8192
+					
+		}
+		
+	
+        }
+      }
+    }
+  },
+  "model": "ollama/qwen35-opencode"
+}
